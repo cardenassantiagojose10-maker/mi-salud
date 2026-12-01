@@ -560,6 +560,20 @@
                     <button class="btn btn-ghost btn-sm" id="btnTestNotification" type="button">Probar</button>
                   </div>
                 </div>
+                <div class="setting-row setting-row-stack">
+                  <div>
+                    <strong>Avisos con la app cerrada</strong>
+                    <p class="setting-desc" id="pushStatusDesc">Recibe los recordatorios aunque la app esté cerrada.</p>
+                  </div>
+                  <div class="push-config">
+                    <input class="input" type="url" id="inputPushServer" placeholder="https://mi-salud-push.TU-CUENTA.workers.dev" autocomplete="off" spellcheck="false" aria-label="Dirección del servidor de notificaciones" />
+                    <div class="setting-controls">
+                      <button class="btn btn-primary btn-sm" id="btnPushConnect" type="button">Conectar</button>
+                      <button class="btn btn-soft btn-sm" id="btnPushTest" type="button" hidden>Probar en 1 min</button>
+                      <button class="btn btn-ghost btn-sm" id="btnPushDisconnect" type="button" hidden>Desconectar</button>
+                    </div>
+                  </div>
+                </div>
                 <div class="setting-row">
                   <div>
                     <strong>Modo insistente (repetir hasta tomarla)</strong>

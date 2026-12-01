@@ -1,0 +1,17 @@
+name = "mi-salud-push"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+# Opcional: restringe que pagina puede usar este servidor (p. ej. "https://usuario.github.io").
+# Si lo dejas vacio, se acepta cualquier origen.
+[vars]
+ALLOWED_ORIGIN = ""
+
+[[durable_objects.bindings]]
+name = "REMINDERS"
+class_name = "ReminderScheduler"
+
+# Durable Objects con SQLite: disponibles en el plan gratuito de Workers
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ReminderScheduler"]

@@ -91,6 +91,7 @@ function showToast(msg) {
 
 function persist() {
   saveState(state);
+  schedulePushSync();
 }
 
 /* ---------------- Navigation & Theme ---------------- */
@@ -215,7 +216,9 @@ function updateNotificationUI() {
   if (perm === 'granted') {
     dot.classList.add('on');
     txt.textContent = 'Alertas activas';
-    desc.textContent = 'Permiso concedido. Recibirás avisos mientras la app esté abierta o en segundo plano.';
+    desc.textContent = isPushActive()
+      ? 'Permiso concedido. Los avisos llegan aunque la app esté cerrada.'
+      : 'Permiso concedido, pero solo avisa con la app abierta. Para recibirlos con la app cerrada, conecta el servidor de notificaciones.';
     btn.textContent = 'Activas';
     btn.disabled = true;
   } else if (perm === 'denied') {
@@ -281,11 +284,347 @@ async function sendSystemNotification(title, body, data = null) {
   }
 }
 
+/* ---------------- Web Push: avisos con la app cerrada ----------------
+ * El temporizador de checkDueReminders solo corre con la pagina viva; el celular la congela
+ * al cerrarla. Para avisar igual, la app sube los proximos recordatorios a un servidor propio
+ * (carpeta push-server/, un Cloudflare Worker) que envia el push a la hora exacta. */
+
+// Si despliegas push-server/, puedes fijar su URL aqui para no escribirla en cada dispositivo.
+const DEFAULT_PUSH_SERVER_URL = '';
+const PUSH_CONFIG_KEY = 'mi_salud_push_v1';
+const PUSH_HORIZON_DAYS = 30;
+const SW_QUEUE_DB = 'mi_salud_sw_queue';
+let pushSyncTimer = null;
+let lastPushSyncBody = '';
+
+function loadPushConfig() {
+  const base = { serverUrl: DEFAULT_PUSH_SERVER_URL, subId: '', enabled: false, lastSyncAt: 0, lastError: '' };
+  try {
+    return { ...base, ...JSON.parse(localStorage.getItem(PUSH_CONFIG_KEY) || '{}') };
+  } catch {
+    return base;
+  }
+}
+
+let pushConfig = loadPushConfig();
+
+function savePushConfig() {
+  try {
+    localStorage.setItem(PUSH_CONFIG_KEY, JSON.stringify(pushConfig));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function isPushSupported() {
+  return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+}
+
+function isPushActive() {
+  return Boolean(pushConfig.enabled && pushConfig.subId);
+}
+
+function pushServerBase() {
+  return (pushConfig.serverUrl || '').trim().replace(/\/+$/, '');
+}
+
+function urlB64ToUint8Array(b64) {
+  const padded = (b64 + '='.repeat((4 - (b64.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(padded);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+/** Recordatorios concretos (tomas pendientes y avisos de citas) para los proximos dias. */
+function buildPushEvents() {
+  const now = Date.now();
+  const todayISO = toLocalDateISO();
+  const events = [];
+
+  // Desde ayer: una toma nocturna sin marcar sigue recordandose hasta 12 h despues
+  for (let i = -1; i < PUSH_HORIZON_DAYS; i++) {
+    const dateISO = addDaysISO(todayISO, i);
+    for (const d of getScheduledDosesForDate(dateISO)) {
+      if (d.log) continue;
+      const at = parseLocalDateTime(dateISO, d.timeHM).getTime();
+      const until = at + 12 * 60 * 60 * 1000;
+      if (until < now) continue;
+      const doseKey = `${d.med.id}|${dateISO}|${d.timeHM}`;
+      events.push({
+        key: `d|${doseKey}`,
+        at,
+        until,
+        notBefore: reminderRuntime.snoozedUntil[doseKey] || 0,
+        repeat: true,
+        title: `⏰ Hora de tu medicamento: ${d.med.name}${d.med.dose ? ` (${d.med.dose})` : ''}`,
+        body: d.med.instructions || 'Toca "Ya me la tomé" para detener los recordatorios.',
+        tag: `med-${d.med.id}-${d.timeHM}`,
+        data: { medId: d.med.id, dateISO, timeHM: d.timeHM }
+      });
+    }
+  }
+
+  const HOUR = 60 * 60 * 1000;
+  for (const c of state.consultations) {
+    if (c.status !== 'upcoming' || !c.dateISO) continue;
+    const timeHM = c.timeHM || '09:00';
+    const appt = parseLocalDateTime(c.dateISO, timeHM).getTime();
+    if (appt - now > (PUSH_HORIZON_DAYS + 1) * 24 * HOUR) continue;
+    const when = formatTimeEs(timeHM);
+    const body = [
+      `${formatDateShortEs(c.dateISO)} a las ${when}`,
+      c.doctor ? `Con ${c.doctor}` : '',
+      c.clinic ? `Lugar: ${c.clinic}` : ''
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const dayAt = appt - 24 * HOUR;
+    // El texto se fija ahora; si el aviso sale tarde (cita creada con menos de 24 h), dice "Hoy"
+    const dayWord = toLocalDateISO(new Date(Math.max(dayAt, now))) === c.dateISO ? 'Hoy' : 'Mañana';
+    const milestones = [
+      { id: '1d', at: dayAt, until: appt - HOUR, title: `📅 ${dayWord} tienes consulta de ${c.specialty} (${when})` },
+      { id: '1h', at: appt - HOUR, until: appt - 10 * 60 * 1000, title: `⏰ A las ${when} tienes consulta de ${c.specialty}` },
+      { id: '10m', at: appt - 10 * 60 * 1000, until: appt + 5 * 60 * 1000, title: `🚨 Ya casi: consulta de ${c.specialty} a las ${when}` }
+    ];
+    for (const m of milestones) {
+      if (m.until < now) continue;
+      events.push({
+        key: `c|${c.id}|${m.id}`,
+        at: m.at,
+        until: m.until,
+        repeat: false,
+        title: m.title,
+        body,
+        tag: `consult-${c.id}`,
+        data: { consultId: c.id }
+      });
+    }
+  }
+
+  return events.sort((a, b) => a.at - b.at).slice(0, 2000);
+}
+
+async function getPushSubscription(reg, { create = false } = {}) {
+  let sub = await reg.pushManager.getSubscription();
+  if (!create && sub) return sub;
+  const res = await fetch(`${pushServerBase()}/vapid-public-key`);
+  if (!res.ok) throw new Error(`el servidor respondió ${res.status}`);
+  const { publicKey } = await res.json();
+  const key = urlB64ToUint8Array(publicKey);
+  if (sub) {
+    // Una suscripcion hecha con otra clave VAPID no sirve para este servidor
+    const current = sub.options?.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
+    const same = current && current.length === key.length && current.every((b, i) => b === key[i]);
+    if (same) return sub;
+    await sub.unsubscribe();
+  }
+  return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+}
+
+async function syncPush({ force = false } = {}) {
+  if (!pushConfig.enabled || !isPushSupported() || !pushServerBase()) return;
+  if (Notification.permission !== 'granted') {
+    pushConfig.lastError = 'el permiso de notificaciones fue retirado';
+    savePushConfig();
+    updatePushUI();
+    return;
+  }
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await getPushSubscription(reg);
+    const body = JSON.stringify({
+      subscription: sub.toJSON(),
+      events: buildPushEvents(),
+      repeatMin: Number(state.settings.repeatIntervalMin ?? 5)
+    });
+    if (!force && body === lastPushSyncBody) return;
+    const res = await fetch(`${pushServerBase()}/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.error || `el servidor respondió ${res.status}`);
+    lastPushSyncBody = body;
+    pushConfig.subId = out.subId;
+    pushConfig.lastSyncAt = Date.now();
+    pushConfig.lastError = '';
+  } catch (err) {
+    pushConfig.lastError = err?.message || String(err);
+  }
+  savePushConfig();
+  updatePushUI();
+}
+
+function schedulePushSync() {
+  if (!pushConfig.enabled) return;
+  clearTimeout(pushSyncTimer);
+  pushSyncTimer = setTimeout(() => syncPush(), 1500);
+}
+
+async function enablePush() {
+  const url = $('#inputPushServer').value.trim().replace(/\/+$/, '');
+  if (!/^https:\/\/[^/]+/i.test(url)) {
+    showToast('Escribe la dirección https:// de tu servidor de notificaciones.');
+    return;
+  }
+  const btn = $('#btnPushConnect');
+  btn.disabled = true;
+  btn.textContent = 'Conectando…';
+  try {
+    if (Notification.permission !== 'granted') {
+      const result = await Notification.requestPermission();
+      if (result !== 'granted') throw new Error('no se concedió el permiso de notificaciones');
+      state.settings.notificationsEnabled = true;
+      saveState(state);
+    }
+    pushConfig.serverUrl = url;
+    const reg = await navigator.serviceWorker.ready;
+    await getPushSubscription(reg, { create: true });
+    pushConfig.enabled = true;
+    pushConfig.subId = '';
+    await syncPush({ force: true });
+    if (!pushConfig.subId) throw new Error(pushConfig.lastError || 'no se pudo registrar en el servidor');
+    showToast('¡Listo! Los recordatorios llegarán aunque la app esté cerrada.');
+  } catch (err) {
+    pushConfig.enabled = false;
+    savePushConfig();
+    showToast(`No se pudo conectar: ${err?.message || err}`);
+  } finally {
+    btn.textContent = 'Conectar';
+    updatePushUI();
+    updateNotificationUI();
+  }
+}
+
+async function disablePush() {
+  const base = pushServerBase();
+  const { subId } = pushConfig;
+  try {
+    if (base && subId) {
+      await fetch(`${base}/unsubscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subId })
+      });
+    }
+  } catch {
+    // Si el servidor no responde, igual se anula la suscripcion local
+  }
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    await sub?.unsubscribe();
+  } catch {
+    // Ignorado
+  }
+  Object.assign(pushConfig, { enabled: false, subId: '', lastError: '', lastSyncAt: 0 });
+  lastPushSyncBody = '';
+  savePushConfig();
+  updatePushUI();
+  updateNotificationUI();
+  showToast('Avisos con la app cerrada desactivados.');
+}
+
+async function testPush() {
+  try {
+    const res = await fetch(`${pushServerBase()}/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subId: pushConfig.subId, delaySec: 60 })
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.error || `el servidor respondió ${res.status}`);
+    showToast('Ahora cierra la app: en 1 minuto debe llegarte una notificación de prueba.');
+  } catch (err) {
+    showToast(`No se pudo programar la prueba: ${err?.message || err}`);
+  }
+}
+
+function updatePushUI() {
+  const desc = $('#pushStatusDesc');
+  if (!desc) return;
+  const input = $('#inputPushServer');
+  const btnConnect = $('#btnPushConnect');
+  const btnTest = $('#btnPushTest');
+  const btnDisconnect = $('#btnPushDisconnect');
+  if (document.activeElement !== input) input.value = pushConfig.serverUrl || '';
+
+  if (!isPushSupported()) {
+    const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
+    desc.textContent = isIOS
+      ? 'En iPhone primero instala la app: botón Compartir → "Agregar a inicio", y ábrela desde ese ícono (requiere iOS 16.4 o superior).'
+      : 'Este navegador no permite notificaciones con la app cerrada. Prueba con Chrome.';
+    input.disabled = true;
+    btnConnect.disabled = true;
+    btnTest.hidden = true;
+    btnDisconnect.hidden = true;
+    return;
+  }
+
+  const active = isPushActive();
+  input.disabled = active;
+  btnConnect.hidden = active;
+  btnConnect.disabled = false;
+  btnTest.hidden = !active;
+  btnDisconnect.hidden = !active;
+  if (!active) {
+    desc.textContent =
+      'Recibe los recordatorios aunque la app esté cerrada. Necesita tu servidor de notificaciones (ver push-server/README.md).';
+  } else if (pushConfig.lastError) {
+    desc.textContent = `Conectado, pero la última sincronización falló (${pushConfig.lastError}). Se reintentará al abrir la app.`;
+  } else {
+    const at = pushConfig.lastSyncAt ? ` · sincronizado ${formatTimeEs(toLocalTimeHM(new Date(pushConfig.lastSyncAt)))}` : '';
+    desc.textContent = `Conectado: los recordatorios llegarán aunque la app esté cerrada${at}.`;
+  }
+}
+
+function applyNotificationAction(action, { medId, dateISO, timeHM, at } = {}) {
+  if (!medId || !dateISO || !timeHM) return;
+  if (action === 'take') {
+    const alreadyLogged = state.doseLogs.some(
+      (l) => l.medId === medId && l.dateISO === dateISO && l.scheduledTime === timeHM
+    );
+    if (!alreadyLogged) toggleDoseStatus(medId, dateISO, timeHM, 'taken');
+  } else if (action === 'snooze') {
+    // Un "En 10 min" de hace rato ya no aplica
+    if (at && Date.now() - at > 10 * 60 * 1000) return;
+    snoozeDose(medId, dateISO, timeHM, 10);
+  }
+}
+
+/** Aplica las acciones tocadas en notificaciones mientras la app estaba cerrada (ver sw.js). */
+async function drainSwActions() {
+  if (!('indexedDB' in window)) return 0;
+  let items = [];
+  try {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open(SW_QUEUE_DB, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('actions', { autoIncrement: true });
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    items = await new Promise((resolve, reject) => {
+      const tx = db.transaction('actions', 'readwrite');
+      const store = tx.objectStore('actions');
+      const all = store.getAll();
+      all.onsuccess = () => store.clear();
+      tx.oncomplete = () => resolve(all.result || []);
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    return 0;
+  }
+  for (const item of items) applyNotificationAction(item.action, item);
+  return items.length;
+}
+
 function snoozeDose(medId, dateISO, timeHM, minutes = 10) {
   const key = `${medId}|${dateISO}|${timeHM}`;
   reminderRuntime.snoozedUntil[key] = Date.now() + minutes * 60 * 1000;
   reminderRuntime.lastNotifiedAt[key] = Date.now();
   saveReminderRuntime();
+  schedulePushSync();
   const modal = $('#reminderAlertModal');
   if (modal?.open) modal.close();
   showToast(`Pospuesto ${minutes} min. Te volveré a recordar hasta que la marques tomada.`);
@@ -363,7 +702,7 @@ function checkConsultationReminders(nowMs) {
         c.doctor ? `Con ${c.doctor}` : '',
         c.clinic ? `Lugar: ${c.clinic}` : ''
       ].filter(Boolean);
-      sendSystemNotification(labelTitle, bodyParts.join(' · '));
+      if (!isPushActive()) sendSystemNotification(labelTitle, bodyParts.join(' · '));
     }
 
     if (!reminderRuntime.consultDismissed[mKey]) {
@@ -415,7 +754,7 @@ function checkDueReminders() {
 
       if (state.settings.soundEnabled) playChime();
       const titlePrefix = isFirstAlert ? '⏰ Hora de tu medicamento' : '🔔 Sigue pendiente tu medicamento';
-      sendSystemNotification(
+      if (!isPushActive()) sendSystemNotification(
         `${titlePrefix}: ${d.med.name} (${d.med.dose})`,
         d.med.instructions || 'Ábrela y marca "Ya me la tomé" para detener los recordatorios.',
         { medId: d.med.id, dateISO: d.dateISO, timeHM: d.timeHM }
@@ -1482,6 +1821,7 @@ function renderProfileView() {
   $('#chkSoundEnabled').checked = Boolean(state.settings.soundEnabled);
   $('#selectRepeatInterval').value = String(state.settings.repeatIntervalMin ?? 5);
   updateNotificationUI();
+  updatePushUI();
 }
 
 function renderCurrentView() {
@@ -2581,6 +2921,9 @@ function initEvents() {
     sendSystemNotification('Prueba de recordatorio', 'Así se verán tus alertas de medicamentos en Mi Salud.');
     showToast('Prueba ejecutada.');
   });
+  $('#btnPushConnect').addEventListener('click', enablePush);
+  $('#btnPushDisconnect').addEventListener('click', disablePush);
+  $('#btnPushTest').addEventListener('click', testPush);
   $('#chkSoundEnabled').addEventListener('change', (e) => {
     state.settings.soundEnabled = e.target.checked;
     persist();
@@ -2650,19 +2993,12 @@ function initEvents() {
 function initPWA() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
-    navigator.serviceWorker.addEventListener('message', (event) => {
+    navigator.serviceWorker.addEventListener('message', async (event) => {
       const msg = event.data;
       if (!msg || msg.type !== 'NOTIFICATION_ACTION') return;
-      const { medId, dateISO, timeHM } = msg.data || {};
-      if (!medId || !dateISO || !timeHM) return;
-      if (msg.action === 'take') {
-        const alreadyLogged = state.doseLogs.some(
-          (l) => l.medId === medId && l.dateISO === dateISO && l.scheduledTime === timeHM
-        );
-        if (!alreadyLogged) toggleDoseStatus(medId, dateISO, timeHM, 'taken');
-      } else if (msg.action === 'snooze') {
-        snoozeDose(medId, dateISO, timeHM, 10);
-      }
+      // El SW deja la accion en la cola; si no pudo (sin IndexedDB), se aplica desde el mensaje
+      const drained = await drainSwActions();
+      if (!drained) applyNotificationAction(msg.action, msg.data || {});
     });
   }
   window.addEventListener('beforeinstallprompt', (e) => {
@@ -2679,3 +3015,11 @@ initEvents();
 initPWA();
 renderAll();
 setInterval(checkDueReminders, 20000);
+drainSwActions();
+syncPush({ force: true });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  drainSwActions();
+  checkDueReminders();
+  syncPush();
+});

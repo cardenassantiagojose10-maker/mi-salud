@@ -931,6 +931,23 @@ h1, h2, h3, h4, p {
   flex-shrink: 0;
 }
 
+.setting-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.push-config {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.push-config .input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
 .backup-actions {
   display: flex;
   flex-wrap: wrap;
