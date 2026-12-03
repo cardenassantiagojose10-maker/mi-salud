@@ -262,7 +262,7 @@ async function sendSystemNotification(title, body, data = null) {
         const opts = {
           body,
           icon: './icons/icon-192.png',
-          badge: './icons/icon-192.png',
+          badge: './icons/badge-96.png',
           tag: data ? `med-${data.medId}-${data.timeHM}` : 'mi-salud-arj-med',
           renotify: true,
           requireInteraction: true,

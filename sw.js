@@ -1,4 +1,4 @@
-const CACHE_NAME = 'mi-salud-v9';
+const CACHE_NAME = 'mi-salud-v10';
 const ASSETS = [
   './',
   './index.html',
@@ -7,6 +7,7 @@ const ASSETS = [
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',
+  './icons/badge-96.png',
   './js/utils.js',
   './js/storage.js',
   './js/app.js'
@@ -81,7 +82,7 @@ self.addEventListener('push', (event) => {
   const options = {
     body: p.body || '',
     icon: './icons/icon-192.png',
-    badge: './icons/icon-192.png',
+    badge: './icons/badge-96.png',
     tag: p.tag || 'mi-salud',
     renotify: true,
     requireInteraction: true,

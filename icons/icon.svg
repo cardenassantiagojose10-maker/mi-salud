@@ -5,11 +5,25 @@
       <stop offset="55%" stop-color="#5b46f6"/>
       <stop offset="100%" stop-color="#8b5cf6"/>
     </linearGradient>
+    <linearGradient id="warm" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fcd34d"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="cool" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e0e7ff"/>
+    </linearGradient>
+    <clipPath id="left"><rect x="96" y="186" width="160" height="140"/></clipPath>
+    <clipPath id="right"><rect x="256" y="186" width="160" height="140"/></clipPath>
   </defs>
   <rect width="512" height="512" rx="112" fill="url(#bg)"/>
-  <circle cx="256" cy="256" r="158" fill="#ffffff" fill-opacity="0.14"/>
-  <!-- Clean modern 4-point star / sparkle emblem -->
-  <path d="M256 126 L288 224 L386 256 L288 288 L256 386 L224 288 L126 256 L224 224 Z" fill="#ffffff"/>
-  <circle cx="372" cy="148" r="34" fill="#fbbf24"/>
-  <path d="M372 130v18l12 10" stroke="#4338ca" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <circle cx="256" cy="256" r="170" fill="#ffffff" fill-opacity="0.12"/>
+  <g transform="rotate(-45 256 256)">
+    <rect x="106" y="198" width="300" height="116" rx="58" fill="#1e1b4b" fill-opacity="0.25" transform="translate(6 10)"/>
+    <rect x="106" y="198" width="300" height="116" rx="58" fill="url(#cool)" clip-path="url(#left)"/>
+    <rect x="106" y="198" width="300" height="116" rx="58" fill="url(#warm)" clip-path="url(#right)"/>
+    <line x1="256" y1="198" x2="256" y2="314" stroke="#4338ca" stroke-opacity="0.35" stroke-width="5"/>
+    <rect x="140" y="218" width="96" height="18" rx="9" fill="#ffffff" fill-opacity="0.9"/>
+    <rect x="276" y="218" width="96" height="18" rx="9" fill="#ffffff" fill-opacity="0.45"/>
+  </g>
 </svg>
